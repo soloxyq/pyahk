@@ -232,6 +232,12 @@ class ResourceManager:
             return False
         if cached_frame is None:
             cached_frame = self.border_frame_manager.get_current_frame()
+        if cached_frame is None:
+            return False
+        is_hud_visible = getattr(self.border_frame_manager, "is_hud_visible", None)
+        if callable(is_hud_visible) and not is_hud_visible(cached_frame):
+            LOG("[ResourceManager] HUD 不可见(转场/读图/死亡界面)，本轮跳过资源判定")
+            return False
         executed = False
         for resource_type, config in configs:
             with context.lock:
@@ -240,7 +246,11 @@ class ResourceManager:
                 if config.get("enabled") is not True:
                     continue
             if self._is_resource_low(
-                resource_type, cached_frame, config=config, token=token
+                resource_type,
+                cached_frame,
+                config=config,
+                token=token,
+                _hud_checked=True,
             ):
                 executed = self._execute_resource(
                     resource_type, config, token=token
@@ -275,6 +285,7 @@ class ResourceManager:
     def _is_resource_low(
         self, resource_type: str, cached_frame: Optional[np.ndarray],
         *, config=None, token: Optional[ProductionToken] = None,
+        _hud_checked: bool = False,
     ) -> bool:
         """检查资源是否低于阈值（使用统一的百分比检测接口）"""
         if config is None:
@@ -308,6 +319,11 @@ class ResourceManager:
             frame = cached_frame if cached_frame is not None else self.border_frame_manager.get_current_frame()
             if frame is None:
                 raise ValueError("无法获取帧数据")
+            if not _hud_checked:
+                is_hud_visible = getattr(self.border_frame_manager, "is_hud_visible", None)
+                if callable(is_hud_visible) and not is_hud_visible(frame):
+                    LOG("[ResourceManager] HUD 不可见(转场/读图/死亡界面)，跳过资源判定")
+                    return False
 
             if detection_mode == "text_ocr":
                 # 文本OCR
@@ -482,7 +498,7 @@ class ResourceManager:
                     match_percentage = 100.0
                 else:
                     match_percentage = self.border_frame_manager._compare_resource_hsv(
-                        frame, x1, y1, width, height, region_name, threshold
+                        frame, x1, y1, width, height, region_name, threshold, config
                     )
 
         except Exception as e:
@@ -491,12 +507,12 @@ class ResourceManager:
             LOG_ERROR(f"[ResourceManager] 详细错误信息: {traceback.format_exc()}")
             match_percentage = 100.0
 
-        # 🔧 检测失败(compare_resource_circle 返回 None)= 本轮状态未知,必须跳过:
+        # 🔧 检测失败或底色被满盾遮蔽(compare_resource_circle 返回 None)= 本轮状态未知,必须跳过:
         # 既不触发药剂(否则模板/区域异常会被当成"血量为 0"而无限狂按),也不上报 OSD
-        # (避免把 None 当成 0% 显示成"血量耗尽")。
+        # (避免把 None 当成 0% 显示成"血量耗尽"或谎报满血)。
         if not isinstance(match_percentage, (int, float)):
-            LOG_ERROR(
-                f"[ResourceManager] {resource_type.upper()} 本轮检测无效(None),跳过判定与上报"
+            LOG(
+                f"[ResourceManager] {resource_type.upper()} 本轮状态未知(None),跳过判定与上报"
             )
             return False
 
@@ -528,7 +544,7 @@ class ResourceManager:
             ):
                 if config.get("enabled") is not True:
                     continue
-                if config.get("detection_mode", "rectangle") != "rectangle":
+                if str(config.get("detection_mode", "rectangle")).lower() != "rectangle":
                     continue
                 rect = self._get_region_from_config(config)
                 if rect is None:
@@ -587,7 +603,10 @@ class ResourceManager:
             config = self.hp_config if resource_type == "hp" else self.mp_config
             if config.get("enabled") is not True:
                 continue
-            if config.get("detection_mode") != "text_ocr" or config.get("ocr_engine") != "paddle":
+            if (
+                str(config.get("detection_mode", "")).lower() != "text_ocr"
+                or str(config.get("ocr_engine", "")).lower() != "paddle"
+            ):
                 continue
             try:
                 rect = parse_screen_rect(

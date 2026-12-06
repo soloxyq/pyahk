@@ -145,6 +145,7 @@ global PersistentPressRoutes := Map()
 global MacroSpecialSuppressed := false
 global MacroManagedSuppressed := false
 global ACTION_PRESS := "press"
+global ACTION_EMERGENCY_PRESS := "emergency_press"
 global ACTION_HOLD := "hold"
 global ACTION_RELEASE := "release"
 global ACTION_SEQUENCE := "sequence"

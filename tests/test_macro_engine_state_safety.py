@@ -1319,14 +1319,21 @@ def test_skill_input_sync_failure_schedules_exact_stopped_callback():
     from PySide6.QtCore import QTimer
 
     engine = object.__new__(MacroEngine)
+    engine._runtime_start_epoch = 5
+    engine._runtime_attempt_epoch = 6
+    engine._stop_due_to_skill_input_failure = mock.Mock()
     with mock.patch.object(QTimer, "singleShot") as single_shot:
         engine._on_skill_input_sync_failed("macro steps rejected")
 
     single_shot.assert_called_once()
     assert single_shot.call_args[0][0] == 0
     callback = single_shot.call_args[0][1]
-    assert callback.__self__ is engine
-    assert callback.__func__ is MacroEngine._stop_due_to_skill_input_failure
+    assert callable(callback)
+    # 即使在回调执行前推进了运行世代，旧回调仍只携带失败当刻的世代参数
+    engine._runtime_start_epoch = 7
+    engine._runtime_attempt_epoch = 8
+    callback()
+    engine._stop_due_to_skill_input_failure.assert_called_once_with(5, 6)
 
 
 def test_skill_input_sync_failure_callback_enters_stopped():

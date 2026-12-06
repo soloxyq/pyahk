@@ -4,12 +4,12 @@
             "Enabled": true,
             "Key": "c",
             "Priority": false,
-            "Timer": 256,
-            "TriggerMode": 0,
+            "Timer": 5500,
+            "TriggerMode": 1,
             "BossOnly": false,
-            "CooldownCoordX": 795,
-            "CooldownCoordY": 995,
-            "CooldownSize": 24,
+            "CooldownCoordX": 777,
+            "CooldownCoordY": 1012,
+            "CooldownSize": 15,
             "ExecuteCondition": 0,
             "ConditionCoordX": 900,
             "ConditionCoordY": 600,
@@ -18,10 +18,10 @@
         },
         "Skill2": {
             "Enabled": true,
-            "Key": "LButton",
+            "Key": "q",
             "Priority": false,
             "Timer": 96,
-            "TriggerMode": 0,
+            "TriggerMode": 2,
             "BossOnly": false,
             "CooldownCoordX": 857,
             "CooldownCoordY": 995,
@@ -33,15 +33,15 @@
             "AltKey": "2"
         },
         "Skill3": {
-            "Enabled": false,
+            "Enabled": true,
             "Key": "3",
             "Priority": false,
             "Timer": 256,
             "TriggerMode": 1,
             "BossOnly": false,
-            "CooldownCoordX": 919,
-            "CooldownCoordY": 995,
-            "CooldownSize": 12,
+            "CooldownCoordX": 907,
+            "CooldownCoordY": 1013,
+            "CooldownSize": 13,
             "ExecuteCondition": 0,
             "ConditionCoordX": 0,
             "ConditionCoordY": 0,
@@ -52,7 +52,7 @@
             "Enabled": true,
             "Key": "4",
             "Priority": false,
-            "Timer": 1000,
+            "Timer": 9000,
             "TriggerMode": 1,
             "BossOnly": false,
             "CooldownCoordX": 981,
@@ -71,7 +71,7 @@
             "Timer": 200,
             "TriggerMode": 1,
             "BossOnly": false,
-            "CooldownCoordX": 857,
+            "CooldownCoordX": 1045,
             "CooldownCoordY": 995,
             "CooldownSize": 12,
             "ExecuteCondition": 0,
@@ -138,6 +138,8 @@
         "boss_mode_hotkey": "",
         "key_press_duration": 10,
         "cooldown_checker_interval": 110,
+        "cooldown_detection_mode": "bgr",
+        "cooldown_match_threshold": 80,
         "capture_interval": 60,
         "sound_feedback_enabled": true,
         "window_activation": {
@@ -178,14 +180,14 @@
                 "enabled": true,
                 "key": "1",
                 "threshold": 40,
-                "cooldown": 1000,
+                "cooldown": 600,
                 "tolerance_h": 25,
                 "tolerance_s": 33,
                 "tolerance_v": 67,
                 "detection_mode": "circle",
                 "center_x": 608,
                 "center_y": 989,
-                "radius": 50
+                "radius": 64
             },
             "mp_config": {
                 "enabled": false,
@@ -201,14 +203,43 @@
                 "region_x2": 1560,
                 "region_y2": 1004
             },
-            "check_interval": 200
+            "check_interval": 100,
+            "hud_anchors": [
+                {
+                    "x": 785,
+                    "y": 1041,
+                    "width": 18,
+                    "height": 17
+                },
+                {
+                    "x": 849,
+                    "y": 1041,
+                    "width": 18,
+                    "height": 17
+                },
+                {
+                    "x": 913,
+                    "y": 1041,
+                    "width": 18,
+                    "height": 17
+                },
+                {
+                    "x": 977,
+                    "y": 1041,
+                    "width": 18,
+                    "height": 17
+                },
+                {
+                    "x": 1041,
+                    "y": 1041,
+                    "width": 18,
+                    "height": 17
+                }
+            ]
         },
         "priority_keys": {
             "enabled": true,
-            "special_keys": [
-                "RButton",
-                "space"
-            ],
+            "special_keys": [],
             "managed_keys": {}
         },
         "macro_steps": [
@@ -257,6 +288,7 @@
             "lang": "eng",
             "psm_mode": 7,
             "char_whitelist": "0123456789/"
-        }
+        },
+        "special_key_resume_delay_ms": 0
     }
 }

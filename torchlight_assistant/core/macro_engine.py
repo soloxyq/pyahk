@@ -859,13 +859,21 @@ class MacroEngine:
             if not self._prepare_target_window_for_ready():
                 raise RuntimeError("目标窗口配置或激活失败")
 
+            # 每次 READY 重同步 AHK 运行时配置（HP/MP 紧急键缓存、强制移动参数、
+            # 按键持续时间、特殊键恢复延时等），防止启动期失败或重载后状态分叉。
+            if not self._sync_ahk_runtime_config():
+                raise RuntimeError("AHK 运行时配置同步失败")
+
             # 进入READY状态时注册所有动态热键
             if not self._register_secondary_hotkeys():
                 raise RuntimeError("动态热键注册未完整成功")
             self.input_handler.start()
 
             self.skill_manager.prepare_border_only()  # 预计算边框
-            self.border_manager.enable_debug_save()
+            if getattr(self, "_is_debug_mode_active", False):
+                self.border_manager.enable_debug_save()
+            elif hasattr(self.border_manager, "disable_debug_save"):
+                self.border_manager.disable_debug_save()
 
             # 收集资源区域配置，用于模板截取
             resource_regions = self._collect_resource_regions()
@@ -1173,9 +1181,19 @@ class MacroEngine:
         """根据当前准备的模式，启动或恢复对应的子系统。"""
         LOG_INFO(f"[状态转换] 启动子系统，当前模式: {self._prepared_mode}")
 
+        # 战斗模式按技能+资源包围盒启用区域捕获（大幅减少每帧传输数据量）；
+        # F8 校准(capture_once_for_debug_and_cache)和寻路模式保持全屏捕获。
+        capture_region = None
+        if self._prepared_mode == "combat":
+            if hasattr(self.skill_manager, "prepare_border_only"):
+                self.skill_manager.prepare_border_only()
+            get_region = getattr(self.border_manager, "get_capture_region", None)
+            if callable(get_region):
+                capture_region = get_region()
+
         # 统一启动屏幕捕获(捕获间隔与 READY 期一次性捕获同一口径,见 _capture_interval_ms)
         self.border_manager.start_capture_loop(
-            interval_ms=self._capture_interval_ms(), capture_region=None
+            interval_ms=self._capture_interval_ms(), capture_region=capture_region
         )
         if getattr(self.border_manager, "running", True) is False:
             raise RuntimeError("屏幕捕获启动失败")
@@ -1490,41 +1508,126 @@ class MacroEngine:
             # 依赖它。空字符串也必须下发，以清除上一份配置遗留的 AHK TargetWin。
             self._sync_ahk_target_window(global_config)
 
-            # 边框管理器不需要配置更新
+            # 战斗模式运行/暂停中若热更新了技能坐标或血球半径，同步更新区域捕获包围盒，
+            # 防止新配置区域落在新旧裁切框之外。若更新和全屏回退双双失败，不能继续伪装正常
+            # 运行，必须告警并请求安全退回 STOPPED。
+            if (
+                getattr(self, "_prepared_mode", None) == "combat"
+                and getattr(self, "_state", None) in (MacroState.RUNNING, MacroState.PAUSED)
+                and getattr(self, "border_manager", None) is not None
+            ):
+                if hasattr(self.border_manager, "prepare_border"):
+                    self.border_manager.prepare_border(skills_config, resource_config)
+                # 热改圆形半径导致旧模板尺寸失配时给出明确重校准提示
+                template_cache = getattr(self.border_manager, "_template_cache", None)
+                if isinstance(template_cache, dict):
+                    for rtype, cfg_key in (("hp", "hp_config"), ("mp", "mp_config")):
+                        rc = resource_config.get(cfg_key, {})
+                        if (
+                            isinstance(rc, dict)
+                            and rc.get("enabled") is True
+                            and str(rc.get("detection_mode", "")).lower() == "circle"
+                            and rc.get("liquid_by_brightness") is not True
+                        ):
+                            tpl = template_cache.get(f"{rtype}_region")
+                            tpl_img = tpl.get("image") if isinstance(tpl, dict) else None
+                            try:
+                                new_r = config_int(rc.get("radius", 0))
+                            except ValueError:
+                                new_r = 0
+                            if (
+                                tpl_img is not None
+                                and new_r > 0
+                                and tpl_img.shape[:2] != (new_r * 2, new_r * 2)
+                            ):
+                                LOG_ERROR(
+                                    f"[配置更新] {rtype.upper()} 圆形检测半径已变更为 {new_r}，"
+                                    "与当前 F8 模板尺寸不符，请按 F8 重新校准后继续运行"
+                                )
+                get_region = getattr(self.border_manager, "get_capture_region", None)
+                update_region = getattr(
+                    self.border_manager, "update_capture_region", None
+                )
+                if callable(get_region) and callable(update_region):
+                    if update_region(get_region()) is False:
+                        LOG_ERROR(
+                            "[配置更新] 战斗捕获区域热更新及全屏回退均失败，请重新按 F8 校准并启动"
+                        )
+                        if hasattr(self, "_on_skill_input_sync_failed"):
+                            self._on_skill_input_sync_failed("战斗捕获区域热更新失败")
 
-            # 洗练管理器配置通过事件系统更新，不需要直接调用
+            # 同步强制移动参数与 AHK 紧急按键/批量运行配置
+            self._sync_ahk_runtime_config(global_config)
 
-            # 设置强制移动键到AHK（仅设置，不注册Hook）
-            # 总是发送，即使是空值，以便清空之前的配置
-            raw_stationary_config = global_config.get(
-                "stationary_mode_config", {}
-            )
-            stationary_config = (
-                raw_stationary_config
-                if isinstance(raw_stationary_config, dict)
-                else {}
-            )
+            # 注意：热键管理现在由状态机驱动，不在这里处理
+
+            # 更新OSD可见性
+            self._update_osd_visibility()
+
+        except Exception as e:
+            LOG_ERROR(f"[配置更新] 处理配置更新时发生错误: {e}")
+            import traceback
+
+            LOG_ERROR(f"[配置更新] 详细错误: {traceback.format_exc()}")
+
+    def _sync_ahk_runtime_config(
+        self, global_config: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """同步强制移动参数与 AHK 批量运行时配置（HP/MP 紧急键、原地类型、时长等）。"""
+        if global_config is None:
+            raw_global = getattr(self, "_global_config", None)
+            global_config = raw_global if isinstance(raw_global, dict) else {}
+
+        handler = getattr(self, "input_handler", None)
+        if handler is None:
+            return True
+
+        all_ok = True
+        raw_stationary_config = global_config.get("stationary_mode_config", {})
+        stationary_config = (
+            raw_stationary_config
+            if isinstance(raw_stationary_config, dict)
+            else {}
+        )
+
+        # 设置强制移动键到AHK（仅设置，不注册Hook；空值同样下发以清空旧配置）
+        set_force_move_key = getattr(handler, "set_force_move_key", None)
+        if callable(set_force_move_key):
             force_move_key = stationary_config.get("force_move_hotkey", "")
-            self.input_handler.set_force_move_key(force_move_key)
-            if force_move_key:
+            if set_force_move_key(force_move_key) is False:
+                LOG_ERROR(f"[强制移动键] 同步到AHK失败: {force_move_key!r}")
+                all_ok = False
+            elif force_move_key:
                 LOG_INFO(f"[强制移动键] 已设置到AHK: {force_move_key}")
             else:
                 LOG_INFO("[强制移动键] 已清空AHK配置")
 
-            # 设置强制移动替换键到AHK（只有用户配置了才发送）
+        # 设置强制移动替换键到AHK
+        set_replacement = getattr(handler, "set_force_move_replacement_key", None)
+        if callable(set_replacement):
             if "force_move_replacement_key" in stationary_config:
-                force_move_replacement_key = stationary_config["force_move_replacement_key"]
-                self.input_handler.set_force_move_replacement_key(
-                    force_move_replacement_key
-                )
-                LOG_INFO(f"[强制移动替换键] 已设置到AHK: {force_move_replacement_key}")
+                force_move_replacement_key = stationary_config[
+                    "force_move_replacement_key"
+                ]
+                if set_replacement(force_move_replacement_key) is False:
+                    LOG_ERROR(
+                        f"[强制移动替换键] 同步到AHK失败: {force_move_replacement_key!r}"
+                    )
+                    all_ok = False
+                else:
+                    LOG_INFO(
+                        f"[强制移动替换键] 已设置到AHK: {force_move_replacement_key}"
+                    )
             else:
-                # 用户未配置，发送空字符串清空AHK配置
-                self.input_handler.set_force_move_replacement_key("")
-                LOG_INFO("[强制移动替换键] 用户未配置，已清空AHK配置")
+                if set_replacement("") is False:
+                    LOG_ERROR("[强制移动替换键] 清空AHK配置失败")
+                    all_ok = False
+                else:
+                    LOG_INFO("[强制移动替换键] 用户未配置，已清空AHK配置")
 
-            # 强制移动期间不被替换的白名单(位移技能等,如 RButton 闪现)
-            # 总是下发,即使空列表也要清空 AHK 端旧值
+        # 强制移动期间不被替换的白名单(位移技能等,如 RButton 闪现)
+        set_passthrough = getattr(handler, "set_force_move_passthrough_keys", None)
+        if callable(set_passthrough):
             raw_passthrough_keys = stationary_config.get(
                 "force_move_passthrough_keys", []
             )
@@ -1540,8 +1643,10 @@ class MacroEngine:
                         "[强制移动白名单] 配置必须是字符串数组，已安全清空"
                     )
                 passthrough_keys = []
-            self.input_handler.set_force_move_passthrough_keys(passthrough_keys)
-            if passthrough_keys:
+            if set_passthrough(passthrough_keys) is False:
+                LOG_ERROR(f"[强制移动白名单] 同步到AHK失败: {passthrough_keys}")
+                all_ok = False
+            elif passthrough_keys:
                 LOG_INFO(
                     f"[强制移动白名单] 已设置到AHK: {passthrough_keys} "
                     f"(强制移动期间这些键正常发送,不替换为 {stationary_config.get('force_move_replacement_key', '')})"
@@ -1549,19 +1654,12 @@ class MacroEngine:
             else:
                 LOG_INFO("[强制移动白名单] 已清空AHK配置(强制移动期间非紧急键都替换)")
 
-            # 🎯 新增：批量更新AHK紧急按键缓存（修复BUG）
-            self._update_ahk_emergency_keys_cache(global_config)
-            
-            # 注意：热键管理现在由状态机驱动，不在这里处理
+        # 批量更新 AHK 紧急按键与运行参数缓存
+        if callable(getattr(handler, "batch_update_config", None)):
+            if not self._update_ahk_emergency_keys_cache(global_config):
+                all_ok = False
 
-            # 更新OSD可见性
-            self._update_osd_visibility()
-
-        except Exception as e:
-            LOG_ERROR(f"[配置更新] 处理配置更新时发生错误: {e}")
-            import traceback
-
-            LOG_ERROR(f"[配置更新] 详细错误: {traceback.format_exc()}")
+        return all_ok
 
     def _update_ahk_emergency_keys_cache(self, global_config: Dict[str, Any]) -> bool:
         """更新AHK紧急按键缓存（修复space按键时HP/MP无法执行的BUG）"""
@@ -2083,20 +2181,54 @@ class MacroEngine:
 
     def _on_skill_input_sync_failed(self, reason: str = ""):
         """运行中输入配置提交失败：延后进入 STOPPED，避免嵌套事件重入状态转换。"""
+        failed_epoch = getattr(self, "_runtime_start_epoch", 0)
+        failed_attempt = getattr(self, "_runtime_attempt_epoch", 0)
         LOG_ERROR(f"[引擎] 技能输入状态同步失败({reason or 'unknown'})，强制停止主功能")
         try:
             from PySide6.QtCore import QTimer
 
-            QTimer.singleShot(0, self._stop_due_to_skill_input_failure)
+            QTimer.singleShot(
+                0,
+                lambda epoch=failed_epoch, attempt=failed_attempt: (
+                    self._stop_due_to_skill_input_failure(epoch, attempt)
+                ),
+            )
         except Exception as e:
             LOG_ERROR(f"[引擎] 调度输入同步失败停机异常，改为直接停机: {e}")
-            self._stop_due_to_skill_input_failure()
+            self._stop_due_to_skill_input_failure(failed_epoch, failed_attempt)
 
-    def _stop_due_to_skill_input_failure(self):
-        """输入热更新失败后的实际停机回调。"""
+    def _stop_due_to_skill_input_failure(
+        self,
+        failed_epoch: Optional[int] = None,
+        failed_attempt: Optional[int] = None,
+    ):
+        """输入/捕获热更新失败后的实际停机回调（按运行世代隔离旧回调）。"""
         try:
-            if self._state != MacroState.STOPPED:
-                self.stop_macro()
+            lock = getattr(self, "_transition_lock", None)
+            if lock is not None:
+                lock.acquire()
+            try:
+                if getattr(self, "_cleanup_done", False):
+                    return
+                current_epoch = getattr(self, "_runtime_start_epoch", 0)
+                if failed_epoch is not None and failed_epoch != current_epoch:
+                    LOG_INFO(
+                        f"[引擎] 忽略旧运行世代的输入/捕获失败停机回调: "
+                        f"failed={failed_epoch}, current={current_epoch}"
+                    )
+                    return
+                current_attempt = getattr(self, "_runtime_attempt_epoch", 0)
+                if failed_attempt is not None and failed_attempt != current_attempt:
+                    LOG_INFO(
+                        f"[引擎] 忽略旧尝试世代的输入/捕获失败停机回调: "
+                        f"failed_attempt={failed_attempt}, current_attempt={current_attempt}"
+                    )
+                    return
+                if self._state != MacroState.STOPPED:
+                    self.stop_macro()
+            finally:
+                if lock is not None:
+                    lock.release()
         except Exception as e:
             LOG_ERROR(f"[引擎] 输入同步失败后强制停止异常: {e}")
 

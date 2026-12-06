@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image
 import os
 import cv2
-from .debug_log import LOG, LOG_ERROR, LOG_INFO
+from .debug_log import LOG, LOG_ERROR, LOG_ERROR_THROTTLED, LOG_INFO
 from .region_utils import parse_screen_rect
 from .config_values import config_float, config_int
 
@@ -19,6 +19,35 @@ from .native_graphics_capture_manager import CaptureConfig
 
 # 全局管理器实例
 _global_border_frame_manager = None
+
+
+class _FrameSnapshot(np.ndarray):
+    """附带虚拟桌面捕获原点的帧快照。
+
+    - 原点直接存放在快照对象自身，只要消费者仍持有旧快照就永久有效；
+    - BorderFrameManager 不维护旧帧强引用表，消费者释放后即可正常 GC；
+    - 切片与派生视图经 __array_finalize__ 默认清除原点，避免子区域误用整帧原点。
+    """
+
+    def __new__(
+        cls,
+        array: np.ndarray,
+        origin: Tuple[int, int] = (0, 0),
+        *,
+        copy: bool = True,
+        readonly: bool = True,
+    ):
+        base = np.array(array, copy=True) if copy else np.asarray(array)
+        obj = base.view(cls)
+        obj._capture_origin = (int(origin[0]), int(origin[1]))
+        if readonly:
+            obj.setflags(write=False)
+        return obj
+
+    def __array_finalize__(self, obj):
+        if obj is None:
+            return
+        self._capture_origin = None
 
 
 class BorderFrameManager:
@@ -42,6 +71,7 @@ class BorderFrameManager:
         # (顺带保证同轮决策基于同一画面)。快照对消费者是**只读共享**的,不得原地修改。
         self._frame_snapshot: Optional[np.ndarray] = None
         self._frame_snapshot_at: float = 0.0
+        self._frame_snapshot_origin: Tuple[int, int] = (0, 0)
         self._frame_origin: Tuple[int, int] = (0, 0)
         self._last_window_capture_origin: Tuple[int, int] = (0, 0)
         self._snapshot_reuse_window = self._compute_reuse_window(capture_interval)
@@ -52,6 +82,7 @@ class BorderFrameManager:
         self.border_width = 0
         self.border_height = 0
         self.skill_coords = []  # 存储技能坐标
+        self.hud_anchors = []  # 可选的静态 HUD 可见性锚点 (如固定技能栏键标)
         self.border_calculated = False
 
         # Native Graphics Capture管理器
@@ -151,6 +182,7 @@ class BorderFrameManager:
             resource_config = {}
         LOG(f"[技能坐标] 开始设置技能坐标，技能配置数量: {len(skills_config)}")
         self.skill_coords = []
+        self.hud_anchors = []
 
         for skill_name, skill_data in skills_config.items():
             if not isinstance(skill_data, dict):
@@ -212,10 +244,13 @@ class BorderFrameManager:
                 hp_region = self._get_resource_region_from_config(hp_config)
                 if hp_region:
                     x1, y1, x2, y2 = hp_region
+                    w, h = x2 - x1, y2 - y1
                     coord_info = {
                         "name": "hp_region",
                         "x": x1, "y": y1,
-                        "size": max(x2 - x1, y2 - y1)  # 使用区域大小作为size
+                        "width": w,
+                        "height": h,
+                        "size": max(w, h),  # 兼容旧字段读取
                     }
                     self.skill_coords.append(coord_info)
                     LOG(f"[技能坐标] 添加HP区域坐标: {coord_info}")
@@ -226,13 +261,43 @@ class BorderFrameManager:
                 mp_region = self._get_resource_region_from_config(mp_config)
                 if mp_region:
                     x1, y1, x2, y2 = mp_region
+                    w, h = x2 - x1, y2 - y1
                     coord_info = {
                         "name": "mp_region",
                         "x": x1, "y": y1,
-                        "size": max(x2 - x1, y2 - y1)  # 使用区域大小作为size
+                        "width": w,
+                        "height": h,
+                        "size": max(w, h),  # 兼容旧字段读取
                     }
                     self.skill_coords.append(coord_info)
                     LOG(f"[技能坐标] 添加MP区域坐标: {coord_info}")
+
+            # 可选的静态 HUD 锚点(如技能栏固定键标)，用于在读图/换层/死亡界面跳过误喝药
+            raw_anchors = resource_config.get("hud_anchors", [])
+            if isinstance(raw_anchors, list):
+                for idx, item in enumerate(raw_anchors):
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        ax = config_int(item["x"])
+                        ay = config_int(item["y"])
+                        aw = config_int(item["width"])
+                        ah = config_int(item["height"])
+                        if aw <= 0 or ah <= 0:
+                            continue
+                    except (KeyError, ValueError):
+                        LOG_ERROR(f"[HUD锚点] 跳过无效锚点配置 #{idx}: {item!r}")
+                        continue
+                    anchor_info = {
+                        "name": f"hud_anchor_{idx}",
+                        "x": ax,
+                        "y": ay,
+                        "width": aw,
+                        "height": ah,
+                        "size": max(aw, ah),
+                    }
+                    self.hud_anchors.append(anchor_info)
+                    self.skill_coords.append(anchor_info)
 
         LOG_INFO(f"[技能坐标] 技能坐标设置完成，有效坐标数量: {len(self.skill_coords)}")
         self._calculate_border()
@@ -241,23 +306,44 @@ class BorderFrameManager:
         """根据技能坐标计算边框区域"""
         if not self.skill_coords:
             LOG(f"[边框计算] 没有技能坐标，无法计算边框")
+            self.border_x = 0
+            self.border_y = 0
+            self.border_width = 0
+            self.border_height = 0
             self.border_calculated = False
             return
         
         LOG(f"[边框计算] 开始计算边框，技能坐标数量: {len(self.skill_coords)}")
         for i, coord in enumerate(self.skill_coords):
-            LOG(f"[边框计算] 技能{i+1}: {coord['name']} 坐标({coord['x']}, {coord['y']}) 大小{coord['size']}")
+            cw = coord.get("width", coord["size"])
+            ch = coord.get("height", coord["size"])
+            LOG(f"[边框计算] 技能{i+1}: {coord['name']} 坐标({coord['x']}, {coord['y']}) 大小{cw}x{ch}")
         
         min_x = min(c["x"] for c in self.skill_coords)
         min_y = min(c["y"] for c in self.skill_coords)
-        max_x = max(c["x"] + c["size"] - 1 for c in self.skill_coords)
-        max_y = max(c["y"] + c["size"] - 1 for c in self.skill_coords)
+        max_x = max(c["x"] + c.get("width", c["size"]) - 1 for c in self.skill_coords)
+        max_y = max(c["y"] + c.get("height", c["size"]) - 1 for c in self.skill_coords)
         self.border_x, self.border_y = min_x, min_y
         self.border_width = max(1, max_x - min_x + 1)
         self.border_height = max(1, max_y - min_y + 1)
         self.border_calculated = True
         
         LOG_INFO(f"[边框计算] 计算完成，边框区域: ({self.border_x}, {self.border_y}) 大小: {self.border_width}x{self.border_height}")
+
+    def get_capture_region(self) -> Optional[Tuple[int, int, int, int]]:
+        """返回战斗模式所需的最小捕获包围盒 (x, y, width, height)；未计算时返回 None。"""
+        if (
+            getattr(self, "border_calculated", False)
+            and getattr(self, "border_width", 0) > 0
+            and getattr(self, "border_height", 0) > 0
+        ):
+            return (
+                int(self.border_x),
+                int(self.border_y),
+                int(self.border_width),
+                int(self.border_height),
+            )
+        return None
 
     def prepare_border(self, skills_config: Dict[str, Any], resource_config: Optional[Dict[str, Any]] = None):
         self.set_skill_coordinates(skills_config, resource_config)
@@ -323,28 +409,58 @@ class BorderFrameManager:
                 return
 
             # 根据是否提供了capture_region来决定捕获模式
-            enable_region = capture_region is not None
-            if enable_region:
-                self._capture_config = CaptureConfig(
-                    target_window_handle=target_hwnd, 
-                    capture_interval_ms=interval_ms, 
-                    enable_region=True, 
-                    region_x=capture_region[0], 
-                    region_y=capture_region[1], 
-                    region_width=capture_region[2], 
-                    region_height=capture_region[3]
+            valid_region = (
+                capture_region is not None
+                and len(capture_region) == 4
+                and capture_region[2] > 0
+                and capture_region[3] > 0
+            )
+            configs_to_try = []
+            if valid_region:
+                configs_to_try.append(
+                    CaptureConfig(
+                        target_window_handle=target_hwnd,
+                        capture_interval_ms=interval_ms,
+                        enable_region=True,
+                        region_x=int(capture_region[0]),
+                        region_y=int(capture_region[1]),
+                        region_width=int(capture_region[2]),
+                        region_height=int(capture_region[3]),
+                    )
                 )
-            else:
-                self._capture_config = CaptureConfig(
-                    target_window_handle=target_hwnd, 
-                    capture_interval_ms=interval_ms, 
-                    enable_region=False
+            # 区域捕获若因坐标贴边/跨屏被原生层拒绝，自动安全回退全屏捕获
+            configs_to_try.append(
+                CaptureConfig(
+                    target_window_handle=target_hwnd,
+                    capture_interval_ms=interval_ms,
+                    enable_region=False,
                 )
+            )
 
             try:
                 from .native_graphics_capture_manager import NativeGraphicsCaptureManager
-                self.graphics_capture = NativeGraphicsCaptureManager(self._capture_config)
-                if self.graphics_capture and self.graphics_capture.start_capture():
+                started = False
+                for idx, candidate_config in enumerate(configs_to_try):
+                    self._capture_config = candidate_config
+                    capture_mgr = NativeGraphicsCaptureManager(candidate_config)
+                    if capture_mgr and capture_mgr.start_capture():
+                        self.graphics_capture = capture_mgr
+                        started = True
+                        if candidate_config.enable_region:
+                            LOG_INFO(
+                                f"[捕获启动] 已启用战斗区域捕获: "
+                                f"({candidate_config.region_x}, {candidate_config.region_y}) "
+                                f"{candidate_config.region_width}x{candidate_config.region_height}"
+                            )
+                        elif valid_region and idx > 0:
+                            LOG_ERROR(
+                                f"[捕获启动] 区域捕获 {capture_region} 启动失败，已安全回退到全屏捕获"
+                            )
+                        break
+                    if capture_mgr:
+                        capture_mgr.cleanup()
+
+                if started:
                     self.running = True
                     self.paused = False
                     # 快照复用窗口跟随**本次实际生效**的捕获间隔(即 interval_ms,
@@ -356,14 +472,91 @@ class BorderFrameManager:
                     # 新会话:作废上个会话可能残留的快照
                     self._frame_snapshot = None
                     self._frame_snapshot_at = 0.0
+                    self._frame_snapshot_origin = (0, 0)
                     self._frame_origin = (0, 0)
                 else:
-                    if self.graphics_capture: self.graphics_capture.cleanup()
                     self.graphics_capture = None
+                    self._capture_config = None
             except Exception as e:
                 LOG_ERROR(f"[捕获启动] 异常: {e}")
                 if self.graphics_capture: self.graphics_capture.cleanup()
                 self.graphics_capture = None
+                self._capture_config = None
+
+    def update_capture_region(
+        self, capture_region: Optional[Tuple[int, int, int, int]]
+    ) -> bool:
+        """运行中热更新战斗区域捕获范围（例如配置热更新新增/移动技能或修改血球半径）。"""
+        with self._capture_lock:
+            if not self.running or not self.graphics_capture:
+                return True
+            current_cfg = self._capture_config
+            if capture_region is None:
+                if current_cfg is not None and not current_cfg.enable_region:
+                    return True
+                updated = self.graphics_capture.set_capture_config(
+                    {"enable_region": False}
+                )
+                if updated:
+                    if current_cfg is not None:
+                        current_cfg.enable_region = False
+                    self._frame_snapshot = None
+                    self._frame_snapshot_at = 0.0
+                return bool(updated)
+
+            rx, ry, rw, rh = (
+                int(capture_region[0]),
+                int(capture_region[1]),
+                int(capture_region[2]),
+                int(capture_region[3]),
+            )
+            if rw <= 0 or rh <= 0:
+                return self.update_capture_region(None)
+
+            # 若新区域已完全落在当前区域内，无需打断原生捕获会话
+            if current_cfg is not None:
+                if not current_cfg.enable_region:
+                    # 原先是全屏，按新区域收窄
+                    pass
+                elif (
+                    rx == current_cfg.region_x
+                    and ry == current_cfg.region_y
+                    and rw == current_cfg.region_width
+                    and rh == current_cfg.region_height
+                ):
+                    return True
+
+            updated = self.graphics_capture.set_capture_config(
+                {
+                    "enable_region": True,
+                    "region": {"x": rx, "y": ry, "width": rw, "height": rh},
+                }
+            )
+            if updated:
+                if current_cfg is not None:
+                    current_cfg.enable_region = True
+                    current_cfg.region_x = rx
+                    current_cfg.region_y = ry
+                    current_cfg.region_width = rw
+                    current_cfg.region_height = rh
+                self._frame_snapshot = None
+                self._frame_snapshot_at = 0.0
+                LOG_INFO(f"[捕获更新] 已更新战斗区域捕获: ({rx}, {ry}) {rw}x{rh}")
+                return True
+
+            # 若新区域越界被原生层拒绝，安全回退全屏
+            LOG_ERROR(
+                f"[捕获更新] 区域捕获 ({rx}, {ry}) {rw}x{rh} 更新失败，回退到全屏捕获"
+            )
+            fallback = self.graphics_capture.set_capture_config(
+                {"enable_region": False}
+            )
+            if fallback:
+                if current_cfg is not None:
+                    current_cfg.enable_region = False
+                self._frame_snapshot = None
+                self._frame_snapshot_at = 0.0
+            return bool(fallback)
 
     def capture_once_for_debug(self, interval_ms: int = 40):
         """进行一次边框区域捕获用于调试保存"""
@@ -424,7 +617,9 @@ class BorderFrameManager:
                             self._frame_origin = (int(rect["x"]), int(rect["y"]))
                             self._save_debug_frame(frame)  # 保存调试帧
                             self._update_template_cache_from_frame(frame, resource_regions)
-                            frame_copy = frame.copy()
+                            frame_copy = _FrameSnapshot(
+                                frame, self._frame_origin, copy=True, readonly=False
+                            )
                 if temp_capture:
                     temp_capture.cleanup()
                 return frame_copy
@@ -447,6 +642,7 @@ class BorderFrameManager:
             # 会话结束,快照作废(防止快速重启后在复用窗口内拿到上个会话的旧帧)
             self._frame_snapshot = None
             self._frame_snapshot_at = 0.0
+            self._frame_snapshot_origin = (0, 0)
             self._frame_origin = (0, 0)
 
     def cleanup(self):
@@ -491,17 +687,43 @@ class BorderFrameManager:
                 self._frame_snapshot_at = 0.0
             return bool(self.running and not self.paused)
 
+    def _bind_frame_origin(
+        self, frame: np.ndarray, origin: Tuple[int, int]
+    ) -> np.ndarray:
+        """返回绑定了虚拟桌面原点的帧快照，并更新当前默认原点。"""
+        normalized = (int(origin[0]), int(origin[1]))
+        self._frame_origin = normalized
+        if isinstance(frame, _FrameSnapshot):
+            frame._capture_origin = normalized
+            return frame
+        return _FrameSnapshot(
+            frame,
+            normalized,
+            copy=False,
+            readonly=not frame.flags.writeable,
+        )
+
+    def _resolve_frame_origin(self, frame: np.ndarray) -> Tuple[int, int]:
+        """优先读取快照自身绑定的虚拟桌面原点；普通 ndarray 回退当前原点。"""
+        origin = getattr(frame, "_capture_origin", None)
+        if origin is not None:
+            return origin
+        if frame is getattr(self, "_frame_snapshot", None):
+            return getattr(
+                self, "_frame_snapshot_origin", getattr(self, "_frame_origin", (0, 0))
+            )
+        return getattr(self, "_frame_origin", (0, 0))
+
     def get_region_from_frame(self, frame: np.ndarray, x: int, y: int, width: int, height: int) -> Optional[np.ndarray]:
         """从当前捕获的帧中提取指定区域 (坐标为绝对屏幕坐标)"""
         try:
             if frame is None:
                 return None
 
-            offset_x, offset_y = 0, 0
             # Frames are output-local in DXGI but all persisted detection
             # coordinates are virtual-desktop physical pixels.  Native capture
-            # reports the absolute rectangle for the current snapshot.
-            offset_x, offset_y = getattr(self, "_frame_origin", (0, 0))
+            # reports the absolute rectangle for each captured snapshot.
+            offset_x, offset_y = self._resolve_frame_origin(frame)
 
             # 计算相对于当前帧的坐标
             relative_x = x - offset_x
@@ -510,7 +732,12 @@ class BorderFrameManager:
             if (relative_x >= 0 and relative_y >= 0 and
                 relative_x + width <= frame.shape[1] and
                 relative_y + height <= frame.shape[0]):
-                return frame[relative_y:relative_y+height, relative_x:relative_x+width]
+                raw_frame = (
+                    frame.view(np.ndarray)
+                    if isinstance(frame, _FrameSnapshot)
+                    else frame
+                )
+                return raw_frame[relative_y:relative_y+height, relative_x:relative_x+width]
             
             return None # 请求的区域不在捕获的帧内
         except Exception as e:
@@ -608,13 +835,224 @@ class BorderFrameManager:
         return parsed
 
     def _create_hp_barrier_mask(self, hsv_region: np.ndarray) -> np.ndarray:
-        """识别 D4 血球上的蓝紫色屏障覆盖层。"""
+        """识别 D4 血球上实心高饱和青蓝/蓝紫护盾覆盖层。
+
+        严格限制色相 H 85..152、高饱和 S>=105 且亮度 V>=48，避免将空血玻璃上的
+        暗淡紫雾(如 BGR 38,24,44 -> H=159,V=44)误判为护盾；红血与护盾交界处的
+        1~5 行细窄过渡线交给 _bridge_small_row_gaps 处理。
+        """
         h = hsv_region[:, :, 0]
         s = hsv_region[:, :, 1]
         v = hsv_region[:, :, 2]
 
-        # OpenCV H: 85..155 ~= 170..310 degrees,覆盖青蓝/蓝紫屏障色。
-        return (h >= 85) & (h <= 155) & (s >= 35) & (v >= 35)
+        return (h >= 85) & (h <= 152) & (s >= 105) & (v >= 48)
+
+    def _create_hp_ambiguous_barrier_mask(self, hsv_region: np.ndarray) -> np.ndarray:
+        """识别临界暗蓝紫护盾区域（高饱和蓝紫、但亮度低于实心盾阈值 V=48）。
+
+        不将其当作实心盾也不当作有血，仅标记为“不可视为确凿空玻璃”的未知遮挡区，
+        防止暗盾只降 1 个亮度级（如 BGR 48,15,26 -> 47,15,26）就从未知跳到药线以下；
+        淡紫空玻璃（如 BGR 38,24,44 -> H=159, R>B）在色相 [85, 152] 之外，不受影响。
+        """
+        h = hsv_region[:, :, 0]
+        s = hsv_region[:, :, 1]
+        v = hsv_region[:, :, 2]
+
+        return (h >= 85) & (h <= 152) & (s >= 105) & (v >= 24) & (v < 48)
+
+    @staticmethod
+    def _bridge_small_row_gaps(
+        is_filled: np.ndarray, valid_rows: np.ndarray, max_gap: int = 5
+    ) -> np.ndarray:
+        """桥接夹在上下有效填充行之间的小间隙（如护盾水平交界线/光效波纹）。
+
+        只填补两侧都被有效填充行夹住且长度 <= max_gap 的内部断层，绝不向顶部
+        空玻璃区域外扩，避免 1~5 行过渡带把满血最长连续段拦腰截断。
+        """
+        if max_gap <= 0 or is_filled.size < 3:
+            return is_filled
+        bridged = is_filled.copy()
+        filled_indices = np.flatnonzero(is_filled & valid_rows)
+        if filled_indices.size < 2:
+            return bridged
+        for idx in range(filled_indices.size - 1):
+            start = int(filled_indices[idx])
+            end = int(filled_indices[idx + 1])
+            gap = end - start - 1
+            if 0 < gap <= max_gap:
+                bridged[start + 1 : end] = valid_rows[start + 1 : end]
+        return bridged
+
+    @staticmethod
+    def _longest_true_run(mask: np.ndarray) -> Optional[Tuple[int, int, int]]:
+        """返回最长连续 True 段 (start, end, length)；不存在时返回 None。"""
+        best = None
+        start = None
+        for idx, value in enumerate(mask):
+            if value:
+                if start is None:
+                    start = idx
+                continue
+            if start is not None:
+                length = idx - start
+                if best is None or length > best[2]:
+                    best = (start, idx - 1, length)
+                start = None
+        if start is not None:
+            length = len(mask) - start
+            if best is None or length > best[2]:
+                best = (start, len(mask) - 1, length)
+        return best
+
+    def _hp_empty_glass_upper_rows(
+        self,
+        bgr_region: np.ndarray,
+        hsv_region: np.ndarray,
+        known_non_empty: np.ndarray,
+        red_filled: np.ndarray,
+        final_mask: np.ndarray,
+        dist_from_center: np.ndarray,
+        radius: int,
+        valid_rows: np.ndarray,
+        row_threshold: np.ndarray,
+        height: int,
+    ) -> int:
+        """只用空玻璃正向证据推导 HP 可能占用的最大行数。
+
+        空玻璃像素必须同时满足：非模板红血、非任何盾色、暗(V<=60)且低色度(<=24)。
+        只有一行超过 60% 像素是空玻璃时才扣除该行；模板不匹配、亮红、盾色或
+        同行颜色混杂都保留为可能有血。球芯若存在始于上半球、长度 >=25% 的连续
+        确认空腔，则液面必在该空腔底边之下。
+        """
+        v = hsv_region[:, :, 2]
+        chroma = v.astype(np.int16) - np.min(bgr_region, axis=2).astype(np.int16)
+        empty_match = (~known_non_empty) & (v <= 60) & (chroma <= 24)
+        empty_u8 = empty_match.astype(np.uint8)
+
+        empty_full = (
+            np.sum(cv2.bitwise_and(empty_u8, empty_u8, mask=final_mask), axis=1)
+            > row_threshold
+        ) & valid_rows
+        non_empty_full = self._bridge_small_row_gaps(
+            valid_rows & (~empty_full), valid_rows, max_gap=5
+        )
+        confirmed_full = valid_rows & (~non_empty_full)
+        upper_rows = max(0, height - int(np.count_nonzero(confirmed_full)))
+
+        inner_circle = (dist_from_center <= radius * 0.78).astype(np.uint8) * 255
+        inner_mask = cv2.bitwise_and(final_mask, inner_circle)
+        inner_sum = np.sum(inner_mask > 0, axis=1)
+        inner_rows = inner_sum > 0
+        if not np.any(inner_rows):
+            return upper_rows
+
+        empty_inner = (
+            np.sum(cv2.bitwise_and(empty_u8, empty_u8, mask=inner_mask), axis=1)
+            > (inner_sum * 0.6)
+        ) & inner_rows
+        non_empty_inner = self._bridge_small_row_gaps(
+            inner_rows & (~empty_inner), inner_rows, max_gap=5
+        )
+        confirmed_inner = inner_rows & (~non_empty_inner)
+        upper_rows = min(
+            upper_rows, max(0, height - int(np.count_nonzero(confirmed_inner)))
+        )
+
+        cavity = self._longest_true_run(confirmed_inner)
+        if (
+            cavity is not None
+            and cavity[2] >= max(6, int(height * 0.25))
+            and cavity[0] <= int(height * 0.35)
+            and self._find_first_contiguous_run(red_filled, 0, cavity[0], 3) is None
+        ):
+            upper_rows = min(upper_rows, max(0, height - 1 - cavity[1]))
+        return upper_rows
+
+    @staticmethod
+    def _find_first_contiguous_run(
+        mask: np.ndarray, start: int, end: int, min_len: int = 3
+    ) -> Optional[int]:
+        """在 [start, end) 内寻找首个严格连续长度 >= min_len 的起始行号。"""
+        if min_len <= 0 or end - start < min_len:
+            return None
+        run = 0
+        for idx in range(start, end):
+            if mask[idx]:
+                run += 1
+                if run >= min_len:
+                    return idx - min_len + 1
+            else:
+                run = 0
+        return None
+
+    @classmethod
+    def _longest_filled_percentage(
+        cls, is_filled: np.ndarray, valid_rows: np.ndarray, height: int, max_gap: int = 5
+    ) -> Tuple[float, int]:
+        """对有效行做内部小间隙桥接后，返回自底向上的最长连续有效段百分比与行数。"""
+        if height <= 0:
+            return 0.0, 0
+        bridged = cls._bridge_small_row_gaps(is_filled, valid_rows, max_gap=max_gap)
+        max_len = 0
+        current_len = 0
+        for i in range(height - 1, -1, -1):
+            if bridged[i] and valid_rows[i]:
+                current_len += 1
+                if current_len > max_len:
+                    max_len = current_len
+            else:
+                current_len = 0
+        return (max_len / height) * 100.0, max_len
+
+    def is_hud_visible(self, frame: np.ndarray) -> bool:
+        """使用固定技能栏键标等静态锚点判断 HUD 是否可见。
+
+        - 未配置 hud_anchors 时返回 True(保持其他游戏/旧配置原行为)。
+        - 配置了锚点时，只要任意 1 个锚点与 F8 模板具有高零均值互相关(>=0.62)且
+          非平坦纯色帧(std>=6.0)，即判定 HUD 在场(容忍局部暴击飘字遮挡单个键标)；
+          转场黑屏/死亡复活界面/全屏菜单遮挡时全部失配，返回 False 以跳过资源判定。
+        """
+        anchors = getattr(self, "hud_anchors", None)
+        if not anchors:
+            return True
+        if frame is None:
+            return False
+
+        with self._cache_lock:
+            templates = [
+                (anchor, self._template_cache.get(anchor["name"]))
+                for anchor in anchors
+            ]
+
+        has_any_template = False
+        for anchor, tpl_entry in templates:
+            if not tpl_entry:
+                continue
+            tpl_bgr = tpl_entry.get("bgr_image")
+            if tpl_bgr is None:
+                continue
+            has_any_template = True
+            cur = self.get_region_from_frame(
+                frame, anchor["x"], anchor["y"], anchor["width"], anchor["height"]
+            )
+            if cur is None:
+                continue
+            if cur.shape[2] == 4:
+                cur = cv2.cvtColor(cur, cv2.COLOR_BGRA2BGR)
+            if cur.shape != tpl_bgr.shape:
+                continue
+            if float(cur.std()) < 6.0:
+                continue
+            cur_f = cur.astype(np.float32) - float(cur.mean())
+            tpl_f = tpl_bgr.astype(np.float32) - float(tpl_bgr.mean())
+            denom = float(np.linalg.norm(cur_f) * np.linalg.norm(tpl_f))
+            if denom > 1e-3 and float((cur_f * tpl_f).sum() / denom) >= 0.62:
+                return True
+
+        # 已配置锚点但尚未通过 F8 采样模板时 fail-closed 跳过，避免未初始化误判
+        if not has_any_template:
+            return False
+        return False
 
     def compare_resource_circle(self, frame: np.ndarray, center_x: int, center_y: int, radius: int, resource_type: str, threshold: float = 0.0, color_config: Optional[dict] = None) -> Optional[float]:
         """使用半圆形蒙版和连续段检测算法，返回匹配百分比（0.0-100.0）。
@@ -626,41 +1064,27 @@ class BorderFrameManager:
         try:
             import cv2
 
+            liquid_by_brightness = bool(
+                color_config and color_config.get("liquid_by_brightness") is True
+            )
             template_name = f"{resource_type}_region"
-            with self._cache_lock:
-                cached_template = self._template_cache.get(template_name)
-            
-            # 如果缓存中没有模板，尝试从当前区域创建模板
-            if cached_template is None:
-                LOG_INFO(f"[圆形检测] 未找到资源模板 {template_name}，尝试从当前区域创建模板")
-                x1, y1 = center_x - radius, center_y - radius
-                region = self.get_region_from_frame(frame, x1, y1, radius * 2, radius * 2)
-                if region is not None:
-                    if region.shape[2] == 4:
-                        region = cv2.cvtColor(region, cv2.COLOR_BGRA2BGR)
-                    hsv_region = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
-                    
-                    # 创建临时模板缓存
-                    cached_template = {
-                        "image": hsv_region.copy(),
-                        "timestamp": time.time(),
-                        "type": "resource_region",
-                        "h_tolerance": color_config.get("tolerance_h", 10) if color_config else 10,
-                        "s_tolerance": color_config.get("tolerance_s", 20) if color_config else 20,
-                        "v_tolerance": color_config.get("tolerance_v", 20) if color_config else 20,
-                    }
-                    # 保存到缓存
-                    with self._cache_lock:
-                        self._template_cache[template_name] = cached_template
-                    LOG_INFO(f"[圆形检测] 已创建资源模板: {template_name}")
-                else:
-                    LOG_ERROR(f"[圆形检测] 无法从区域创建模板: {template_name} → 本轮跳过(不触发)")
+            cached_template = None
+            template_hsv = None
+            if not liquid_by_brightness:
+                with self._cache_lock:
+                    cached_template = self._template_cache.get(template_name)
+
+                # 绝不能在战斗中拿当前帧(可能残血/带毒)自建永久模板，必须 fail-closed
+                if cached_template is None:
+                    LOG_ERROR(
+                        f"[圆形检测] 未找到资源模板: {template_name}，请先按F8初始化 → 本轮跳过(不触发)"
+                    )
                     return None
 
-            template_hsv = cached_template.get("image")
-            if template_hsv is None:
-                LOG_ERROR(f"[圆形检测] 缓存的模板无效: {template_name} → 本轮跳过(不触发)")
-                return None
+                template_hsv = cached_template.get("image")
+                if template_hsv is None:
+                    LOG_ERROR(f"[圆形检测] 缓存的模板无效: {template_name} → 本轮跳过(不触发)")
+                    return None
 
             x1, y1 = center_x - radius, center_y - radius
             region = self.get_region_from_frame(frame, x1, y1, radius * 2, radius * 2)
@@ -671,6 +1095,15 @@ class BorderFrameManager:
             if region.shape[2] == 4:
                 region = cv2.cvtColor(region, cv2.COLOR_BGRA2BGR)
             hsv_region = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+
+            if not liquid_by_brightness and hsv_region.shape != template_hsv.shape:
+                LOG_ERROR_THROTTLED(
+                    f"circle_tpl_mismatch_{resource_type}",
+                    3.0,
+                    f"[圆形检测] {resource_type.upper()} 模板尺寸{template_hsv.shape}与当前区域"
+                    f"{hsv_region.shape}不一致，请重新按 F8 校准模板 → 本轮跳过(不触发)",
+                )
+                return None
 
             # --- 半圆蒙版逻辑（优化版）---
             # 使用更精确的圆形掩码创建
@@ -709,18 +1142,34 @@ class BorderFrameManager:
             # --- 结束 ---
 
             if color_config:
-                h_tolerance = color_config.get("tolerance_h", cached_template.get("h_tolerance", 10))
-                s_tolerance = color_config.get("tolerance_s", cached_template.get("s_tolerance", 20))
-                v_tolerance = color_config.get("tolerance_v", cached_template.get("v_tolerance", 20))
-            else:
+                h_tolerance = color_config.get(
+                    "tolerance_h",
+                    cached_template.get("h_tolerance", 10) if cached_template else 10,
+                )
+                s_tolerance = color_config.get(
+                    "tolerance_s",
+                    cached_template.get("s_tolerance", 20) if cached_template else 20,
+                )
+                v_tolerance = color_config.get(
+                    "tolerance_v",
+                    cached_template.get("v_tolerance", 20) if cached_template else 20,
+                )
+            elif cached_template:
                 h_tolerance = cached_template.get("h_tolerance", 10)
                 s_tolerance = cached_template.get("s_tolerance", 20)
                 v_tolerance = cached_template.get("v_tolerance", 20)
+            else:
+                h_tolerance, s_tolerance, v_tolerance = 10, 20, 20
+
+            # 计算每行的有效像素阈值（蒙版内像素数的60%）
+            mask_vertical_sum = np.sum(final_mask > 0, axis=1)
+            valid_rows = mask_vertical_sum > 0
+            row_threshold = mask_vertical_sum * 0.6
 
             # 色相无关检测(liquid_by_brightness):中毒等状态会改变液体色相(如 HP 中毒变绿),
             # 但液体始终"高饱和 + 高亮度",空玻璃则是暗灰。开启后只按 S/V 阈值判定"有液体",
             # 完全忽略色相。仅当 hp_config/mp_config 显式开启时生效,不影响冷却/取点色/其他配置。
-            if color_config and color_config.get("liquid_by_brightness") is True:
+            if liquid_by_brightness:
                 s_min = self._finite_config_number(
                     color_config.get("s_min", 30), "s_min", 0.0, 100.0
                 ) * 2.55  # 0-100 -> OpenCV 0-255
@@ -728,8 +1177,131 @@ class BorderFrameManager:
                     color_config.get("v_min", 25), "v_min", 0.0, 100.0
                 ) * 2.55
                 pixel_match = (hsv_region[:, :, 1] > s_min) & (hsv_region[:, :, 2] > v_min)
+                masked_match = cv2.bitwise_and(
+                    pixel_match.astype(np.uint8), pixel_match.astype(np.uint8), mask=final_mask
+                )
+                is_filled = (np.sum(masked_match, axis=1) > row_threshold) & valid_rows
+                match_percentage, max_len = self._longest_filled_percentage(
+                    is_filled, valid_rows, height, max_gap=5
+                )
+            elif resource_type == "hp" and self._should_detect_hp_barrier(color_config):
+                # 把“红色液面证据”、“实心护盾”与“临界暗蓝紫未知遮挡”三者分开：
+                # 1) 实心护盾保持严格阈值(V>=48)，不放宽；
+                # 2) 临界暗蓝紫(24<=V<48)既不当作实心盾，也绝不当作确凿空玻璃。
+                red_match = self._create_enhanced_color_mask(
+                    hsv_region,
+                    template_hsv,
+                    resource_type,
+                    h_tolerance,
+                    s_tolerance,
+                    v_tolerance,
+                    {"detect_barrier": False},
+                )
+                bar_match = self._create_hp_barrier_mask(hsv_region)
+                amb_match = self._create_hp_ambiguous_barrier_mask(hsv_region)
+                # 两类盾的像素并集只表示“看不清”，不表示“有血”；亮/暗盾同行交替时
+                # 不能因为单类都不足 60% 就绕过遮挡分支。
+                shield_match = bar_match | amb_match
+                union_match = red_match | bar_match
+
+                red_masked = cv2.bitwise_and(
+                    red_match.astype(np.uint8), red_match.astype(np.uint8), mask=final_mask
+                )
+                bar_masked = cv2.bitwise_and(
+                    bar_match.astype(np.uint8), bar_match.astype(np.uint8), mask=final_mask
+                )
+                shield_masked = cv2.bitwise_and(
+                    shield_match.astype(np.uint8), shield_match.astype(np.uint8), mask=final_mask
+                )
+                union_masked = cv2.bitwise_and(
+                    union_match.astype(np.uint8), union_match.astype(np.uint8), mask=final_mask
+                )
+
+                red_filled = (np.sum(red_masked, axis=1) > row_threshold) & valid_rows
+                bar_filled = (np.sum(bar_masked, axis=1) > row_threshold) & valid_rows
+                shield_filled = (np.sum(shield_masked, axis=1) > row_threshold) & valid_rows
+                union_filled = (np.sum(union_masked, axis=1) > row_threshold) & valid_rows
+                mask_pixels = int(np.count_nonzero(final_mask))
+                shield_ratio = (
+                    float(np.count_nonzero(shield_masked)) / mask_pixels
+                    if mask_pixels > 0
+                    else 0.0
+                )
+
+                if not np.any(shield_filled) and shield_ratio < 0.10:
+                    match_percentage, max_len = self._longest_filled_percentage(
+                        red_filled, valid_rows, height, max_gap=5
+                    )
+                else:
+                    upper_rows = self._hp_empty_glass_upper_rows(
+                        region,
+                        hsv_region,
+                        red_match | shield_match,
+                        red_filled,
+                        final_mask,
+                        dist_from_center,
+                        radius,
+                        valid_rows,
+                        row_threshold,
+                        height,
+                    )
+                    upper_pct = (upper_rows / height) * 100.0
+                    upper_limit = max(float(threshold or 0.0), 40.0)
+
+                    if upper_pct < upper_limit:
+                        # 严格上界定理：即便把可见红血、实心护盾与临界暗蓝紫全部保守计入，
+                        # 确凿空玻璃面积仍足以证明真实血量低于安全线。
+                        match_percentage, max_len = upper_pct, upper_rows
+                    elif np.any(bar_filled):
+                        # 仅当明确实心护盾顶部严格上方(y < bar_top)无临界暗盾遮挡，且存在
+                        # 与盾顶连通的严格连续 >=3 行真实红血时，才确认半盾托底、上方露红。
+                        union_bridged = self._bridge_small_row_gaps(
+                            union_filled, valid_rows, max_gap=5
+                        )
+                        bar_top = int(np.flatnonzero(bar_filled)[0])
+                        if np.any(shield_filled[:bar_top]):
+                            LOG(
+                                f"[圆形检测] HP 盾顶上方存在临界暗蓝紫遮挡"
+                                f"(upper={upper_pct:.1f}%, bar_top={bar_top}) → 返回未知(None)"
+                            )
+                            return None
+                        conn_top = bar_top
+                        while (
+                            conn_top > 0
+                            and union_bridged[conn_top - 1]
+                            and valid_rows[conn_top - 1]
+                        ):
+                            conn_top -= 1
+                        red_top = self._find_first_contiguous_run(
+                            red_filled, conn_top, bar_top, min_len=3
+                        )
+                        if red_top is not None:
+                            capped_union = union_filled.copy()
+                            capped_union[:red_top] = False
+                            capped_pct, capped_len = self._longest_filled_percentage(
+                                capped_union, valid_rows, height, max_gap=5
+                            )
+                            if capped_pct < upper_limit:
+                                LOG(
+                                    f"[圆形检测] HP 盾上虽露红但盾内断带严重"
+                                    f"(upper={upper_pct:.1f}%, capped={capped_pct:.1f}%) → 返回未知(None)"
+                                )
+                                return None
+                            match_percentage, max_len = capped_pct, capped_len
+                        else:
+                            LOG(
+                                f"[圆形检测] HP 底色被护盾遮蔽"
+                                f"(upper={upper_pct:.1f}%, bar_top={bar_top}) → 返回未知(None)"
+                            )
+                            return None
+                    else:
+                        # 无独占实心盾行，且缺少足够的空玻璃正向证据 -> 返回未知(None)
+                        LOG(
+                            f"[圆形检测] HP 底色被混合/暗盾遮蔽"
+                            f"(upper={upper_pct:.1f}%) → 返回未知(None)"
+                        )
+                        return None
             else:
-                # 使用增强的颜色匹配（支持红色双区间）
                 pixel_match = self._create_enhanced_color_mask(
                     hsv_region,
                     template_hsv,
@@ -739,46 +1311,40 @@ class BorderFrameManager:
                     v_tolerance,
                     color_config,
                 )
+                masked_match = cv2.bitwise_and(
+                    pixel_match.astype(np.uint8), pixel_match.astype(np.uint8), mask=final_mask
+                )
+                is_filled = (np.sum(masked_match, axis=1) > row_threshold) & valid_rows
+                match_percentage, max_len = self._longest_filled_percentage(
+                    is_filled, valid_rows, height, max_gap=5
+                )
 
-            # --- 优化的连续段检测算法 ---
-            # 计算每行在蒙版内的匹配像素数
-            masked_match = cv2.bitwise_and(pixel_match.astype(np.uint8), pixel_match.astype(np.uint8), mask=final_mask)
-            vertical_sum = np.sum(masked_match, axis=1)
-
-            # 计算每行的有效像素阈值（蒙版内像素数的60%）
-            mask_vertical_sum = np.sum(final_mask > 0, axis=1)
-            row_threshold = mask_vertical_sum * 0.6
-            is_filled = vertical_sum > row_threshold
-
-            # 从底部向上找到最长的连续有效行段
-            max_len = 0
-            current_len = 0
-            for i in range(height-1, -1, -1):  # 从下往上扫描
-                if is_filled[i] and mask_vertical_sum[i] > 0:  # 该行有蒙版且有效
-                    current_len += 1
-                    if current_len > max_len:
-                        max_len = current_len
-                else:
-                    current_len = 0
-
-            # 计算百分比：最长连续段 / 总高度
-            if height > 0:
-                match_percentage = (max_len / height) * 100.0
-            else:
-                match_percentage = 0.0
-
-            LOG_INFO(f"[圆形检测] {resource_type.upper()} 检测结果: {match_percentage:.1f}% (连续段长度: {max_len}/{height})")
+            LOG(f"[圆形检测] {resource_type.upper()} 检测结果: {match_percentage:.1f}% (连续段长度: {max_len}/{height})")
             return match_percentage
 
         except Exception as e:
             LOG_ERROR(f"[圆形检测] {resource_type} 检测异常: {e} → 本轮跳过(不触发)")
             return None
 
-    def compare_cooldown_image(self, frame: np.ndarray, x: int, y: int, skill_name: str, size: int, threshold: float = 0.7) -> Optional[float]:
-        """使用HSV容差检测，统一处理技能冷却。
+    def compare_cooldown_image(
+        self,
+        frame: np.ndarray,
+        x: int,
+        y: int,
+        skill_name: str,
+        size: int,
+        threshold: float = 0.95,
+        detection_mode: str = "hsv",
+    ) -> Optional[float]:
+        """比对技能冷却/左下角 BUFF 区域，返回匹配百分比 (0.0-100.0)。
 
-        返回:
-            匹配百分比(0.0-100.0)；若检测失败/数据缺失，返回 None 以便上层安全跳过。
+        支持两种检测模式:
+        - "hsv" (默认): 原有 HSV 容差 (H<=10, S<=20, V<=25)，保持未验证游戏配置行为不变。
+        - "bgr" (D4 等可显式启用): BGR 通道最大差 <=30 免疫暗部环境色偏，并结合局部剧烈突变
+          抑制(单通道差 >65 的像素占比 >=8% 时显著压低得分)，避免细绿字 BUFF 叠加在干净底图上
+          被误判为就绪。
+
+        检测失败/数据缺失返回 None 以便上层安全跳过。
         """
         try:
             import cv2
@@ -797,11 +1363,6 @@ class BorderFrameManager:
                 LOG_ERROR(f"[冷却检测] 未找到技能模板: {template_name}")
                 return None
 
-            template_hsv = cached_template.get("image")
-            if template_hsv is None:
-                LOG_ERROR(f"[冷却检测] 缓存的模板无效: {template_name}")
-                return None
-
             current_region = self.get_region_from_frame(frame, x, y, size, size)
             if current_region is None:
                 LOG_ERROR(f"[冷却检测] 无法获取技能区域: {skill_name} 坐标({x}, {y}) 大小{size}")
@@ -809,43 +1370,91 @@ class BorderFrameManager:
 
             if current_region.shape[2] == 4:
                 current_region = cv2.cvtColor(current_region, cv2.COLOR_BGRA2BGR)
+
+            mode = str(detection_mode or "hsv").strip().lower()
+            if mode == "bgr":
+                template_bgr = cached_template.get("bgr_image")
+                if template_bgr is None:
+                    template_hsv = cached_template.get("image")
+                    if template_hsv is None:
+                        LOG_ERROR(f"[冷却检测] 缓存的模板无效: {template_name}")
+                        return None
+                    template_bgr = cv2.cvtColor(template_hsv, cv2.COLOR_HSV2BGR)
+
+                if current_region.shape != template_bgr.shape:
+                    current_region = cv2.resize(
+                        current_region, (template_bgr.shape[1], template_bgr.shape[0])
+                    )
+
+                total_pixels = current_region.shape[0] * current_region.shape[1]
+                if total_pixels == 0:
+                    LOG_ERROR(f"[冷却检测] 技能区域像素数为0: {skill_name}")
+                    return None
+
+                max_diff = np.max(
+                    np.abs(current_region.astype(np.int16) - template_bgr.astype(np.int16)),
+                    axis=2,
+                )
+                matching_pixels = np.count_nonzero(max_diff <= 30)
+                base_match = (matching_pixels / total_pixels) * 100.0
+                # 局部剧烈突变抑制：全局环境光只造成 ±5~15 缓变，而细绿字 BUFF / CD 倒计时
+                # 会在 10%~30% 局部像素产生 >65 的强突变；超过 8% 即压低匹配度防止误就绪。
+                severe_ratio = float(np.count_nonzero(max_diff > 65)) / total_pixels
+                if severe_ratio >= 0.08:
+                    penalized = max(0.0, (1.0 - severe_ratio * 4.0) * 100.0)
+                    match_percentage = min(base_match, penalized)
+                else:
+                    match_percentage = base_match
+
+                LOG(
+                    f"[冷却检测] {skill_name} (BGR) - 总像素={total_pixels}, "
+                    f"匹配={matching_pixels} ({base_match:.1f}%), 强突变={severe_ratio*100:.1f}%, "
+                    f"最终匹配度={match_percentage:.2f}%"
+                )
+                return match_percentage
+
+            # 默认 HSV 模式（完全保持既有容差语义）
+            template_hsv = cached_template.get("image")
+            if template_hsv is None:
+                template_bgr = cached_template.get("bgr_image")
+                if template_bgr is None:
+                    LOG_ERROR(f"[冷却检测] 缓存的模板无效: {template_name}")
+                    return None
+                template_hsv = cv2.cvtColor(template_bgr, cv2.COLOR_BGR2HSV)
+
             hsv_region = cv2.cvtColor(current_region, cv2.COLOR_BGR2HSV)
-
             if hsv_region.shape != template_hsv.shape:
-                hsv_region = cv2.resize(hsv_region, (template_hsv.shape[1], template_hsv.shape[0]))
+                hsv_region = cv2.resize(
+                    hsv_region, (template_hsv.shape[1], template_hsv.shape[0])
+                )
 
-            # 技能冷却使用适中的容差，避免过于严格
-            h_tolerance = 10  # 从5增加到10
-            s_tolerance = 20  # 从15增加到20
-            v_tolerance = 25  # 从20增加到25
+            h_tolerance = 10
+            s_tolerance = 20
+            v_tolerance = 25
 
             h_diff = np.abs(hsv_region[:, :, 0].astype(np.int16) - template_hsv[:, :, 0].astype(np.int16))
             h_diff = np.minimum(h_diff, 180 - h_diff)
             s_diff = np.abs(hsv_region[:, :, 1].astype(np.int16) - template_hsv[:, :, 1].astype(np.int16))
             v_diff = np.abs(hsv_region[:, :, 2].astype(np.int16) - template_hsv[:, :, 2].astype(np.int16))
-            
-            # 分解布尔比较操作以避免数组比较错误
-            h_match = h_diff <= h_tolerance
-            s_match = s_diff <= s_tolerance
-            v_match = v_diff <= v_tolerance
-            pixel_match = h_match & s_match & v_match
 
+            pixel_match = (h_diff <= h_tolerance) & (s_diff <= s_tolerance) & (v_diff <= v_tolerance)
             total_pixels = hsv_region.shape[0] * hsv_region.shape[1]
-            if total_pixels == 0: 
+            if total_pixels == 0:
                 LOG_ERROR(f"[冷却检测] 技能区域像素数为0: {skill_name}")
                 return None
-            
+
             matching_pixels = np.count_nonzero(pixel_match)
             match_percentage = (matching_pixels / total_pixels) * 100.0
-            
-            # 高频: 技能冷却逐帧匹配详情 -> 仅在 DEBUG=1 时输出
-            LOG(f"[冷却检测] {skill_name} - 匹配详情: 总像素={total_pixels}, 匹配像素={matching_pixels}, 匹配度={match_percentage:.2f}%")
+            LOG(
+                f"[冷却检测] {skill_name} (HSV) - 总像素={total_pixels}, "
+                f"匹配像素={matching_pixels}, 匹配度={match_percentage:.2f}%"
+            )
             return match_percentage
 
         except Exception as e:
-            LOG_ERROR(f"[HSV冷却检测] {skill_name} 检测异常: {e}")
+            LOG_ERROR(f"[冷却检测] {skill_name} 检测异常: {e}")
             import traceback
-            LOG_ERROR(f"[HSV冷却检测] 详细错误信息: {traceback.format_exc()}")
+            LOG_ERROR(f"[冷却检测] 详细错误信息: {traceback.format_exc()}")
             return None
 
     def has_template_cache(self, template_name: str) -> bool:
@@ -859,7 +1468,17 @@ class BorderFrameManager:
             self._template_cache[template_name] = template_data
             LOG_INFO(f"[模板缓存] 已设置模板: {template_name}")
     
-    def _compare_resource_hsv(self, frame: np.ndarray, x: int, y: int, width: int, height: int, resource_name: str, threshold: float) -> Optional[float]:
+    def _compare_resource_hsv(
+        self,
+        frame: np.ndarray,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        resource_name: str,
+        threshold: float,
+        color_config: Optional[dict] = None,
+    ) -> Optional[float]:
         """使用 HSV 容差和有效填充行统计返回资源百分比。
 
         计算方式说明:
@@ -885,9 +1504,9 @@ class BorderFrameManager:
                 LOG_ERROR(f"[HSV检测] 缓存的模板无效: {resource_name}")
                 return None
 
-            # 获取区域图像（优先使用传入的width/height，其次使用缓存的）
-            t_width = cached_template.get("width", width)
-            t_height = cached_template.get("height", height)
+            # 优先使用本次传入的实时配置尺寸，其次回退到缓存值
+            t_width = width if width and width > 0 else cached_template.get("width", width)
+            t_height = height if height and height > 0 else cached_template.get("height", height)
             region = self.get_region_from_frame(frame, x, y, t_width, t_height)
             if region is None:
                 LOG_ERROR(f"[HSV检测] 无法获取资源区域: {resource_name} 坐标({x}, {y}) 大小{t_width}x{t_height}")
@@ -902,16 +1521,27 @@ class BorderFrameManager:
             if hsv_region.shape != template_hsv.shape:
                 hsv_region = cv2.resize(hsv_region, (template_hsv.shape[1], template_hsv.shape[0]))
 
-            # 获取容差设置
-            h_tolerance = cached_template.get("h_tolerance", 10)
-            s_tolerance = cached_template.get("s_tolerance", 20)
-            v_tolerance = cached_template.get("v_tolerance", 20)
+            # 获取容差设置（优先读取实时配置）
+            if color_config:
+                h_tolerance = color_config.get("tolerance_h", cached_template.get("h_tolerance", 10))
+                s_tolerance = color_config.get("tolerance_s", cached_template.get("s_tolerance", 20))
+                v_tolerance = color_config.get("tolerance_v", cached_template.get("v_tolerance", 20))
+            else:
+                h_tolerance = cached_template.get("h_tolerance", 10)
+                s_tolerance = cached_template.get("s_tolerance", 20)
+                v_tolerance = cached_template.get("v_tolerance", 20)
 
-            # 使用增强的颜色匹配（支持红色双区间）
+            # 使用增强的颜色匹配（支持红色双区间和屏障开关）
             # 从resource_name中提取资源类型
             resource_type = resource_name.replace('_region', '') if '_region' in resource_name else 'unknown'
             pixel_match = self._create_enhanced_color_mask(
-                hsv_region, template_hsv, resource_type, h_tolerance, s_tolerance, v_tolerance
+                hsv_region,
+                template_hsv,
+                resource_type,
+                h_tolerance,
+                s_tolerance,
+                v_tolerance,
+                color_config,
             )
 
             # --- 优化的填充行检测算法 ---
@@ -1020,14 +1650,15 @@ class BorderFrameManager:
                 frame = np.array(sct_img)
                 frame_bgr = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
 
-            # 保存截图用于调试
-            try:
-                save_path = "D:\\gtemp"
-                os.makedirs(save_path, exist_ok=True)
-                cv2.imwrite(os.path.join(save_path, "mss_capture.png"), frame_bgr)
-                LOG_INFO("[帧保存] MSS截图已保存到 D:\\gtemp\\mss_capture.png")
-            except Exception as save_e:
-                LOG_ERROR(f"[帧保存] 保存MSS截图失败: {save_e}")
+            # 仅在显式启用调试保存时才写入磁盘，避免无 D 盘或高频写盘
+            if self.debug_save_enabled:
+                try:
+                    os.makedirs(self.debug_save_path, exist_ok=True)
+                    out_path = os.path.join(self.debug_save_path, "mss_capture.png")
+                    cv2.imwrite(out_path, frame_bgr)
+                    LOG_INFO(f"[帧保存] MSS截图已保存到 {out_path}")
+                except Exception as save_e:
+                    LOG_ERROR(f"[帧保存] 保存MSS截图失败: {save_e}")
 
             LOG_INFO(f"[帧捕获-MSS] 成功捕获目标窗口帧，尺寸: {frame_bgr.shape}")
             return frame_bgr
@@ -1089,7 +1720,8 @@ class BorderFrameManager:
             LOG_INFO(f"[调试保存] 成功！帧数据已保存到: {filepath}")
 
         except Exception as e:
-            LOG_ERROR(f"[调试保存] 保存帧数据时发生错误: {e}", exc_info=True)
+            import traceback
+            LOG_ERROR(f"[调试保存] 保存帧数据时发生错误: {e}\n{traceback.format_exc()}")
     
     def _update_template_cache_from_frame(self, frame: np.ndarray, resource_regions: Optional[Dict[str, Tuple[int, int, int, int]]] = None):
         """从帧数据中更新模板缓存（支持技能冷却和资源检测）"""
@@ -1117,12 +1749,36 @@ class BorderFrameManager:
                             
                             self._template_cache[coord["name"]] = {
                                 "image": hsv_region.copy(),
+                                "bgr_image": region.copy(),
                                 "timestamp": current_time,
                                 "x": x, "y": y, "size": size,
                                 "type": "skill_cooldown"
                             }
                             skill_template_count += 1
                             LOG(f"[模板缓存] 更新技能模板: {coord['name']}")
+
+                # 更新静态 HUD 锚点模板（用于转场/死亡/黑屏 HUD 消失门禁）
+                for anchor in getattr(self, "hud_anchors", []):
+                    ax, ay, aw, ah = (
+                        anchor["x"],
+                        anchor["y"],
+                        anchor["width"],
+                        anchor["height"],
+                    )
+                    a_region = self.get_region_from_frame(frame, ax, ay, aw, ah)
+                    if a_region is not None:
+                        import cv2
+                        if a_region.shape[2] == 4:
+                            a_region = cv2.cvtColor(a_region, cv2.COLOR_BGRA2BGR)
+                        self._template_cache[anchor["name"]] = {
+                            "bgr_image": a_region.copy(),
+                            "timestamp": current_time,
+                            "x": ax,
+                            "y": ay,
+                            "width": aw,
+                            "height": ah,
+                            "type": "hud_anchor",
+                        }
 
                 # 更新资源检测模板
                 resource_template_count = 0
@@ -1197,6 +1853,11 @@ class BorderFrameManager:
         """启用调试保存"""
         self.debug_save_enabled = True
         LOG(f"[调试保存] 调试保存已启用，保存路径: {self.debug_save_path}")
+
+    def disable_debug_save(self):
+        """禁用调试保存"""
+        self.debug_save_enabled = False
+        LOG("[调试保存] 调试保存已禁用")
     
     def get_current_frame(self) -> Optional[np.ndarray]:
         """获取当前帧的**独立快照**(BGRA, H×W×4)。
@@ -1231,18 +1892,20 @@ class BorderFrameManager:
                 view = self.graphics_capture.get_latest_frame()
                 if view is None:
                     return None
-                # 锁内复制:覆写只可能发生在下一次(也必须拿本锁的)取帧调用里,
-                # 因此这次 memcpy 期间缓冲区不可能变化 —— 完全同步,非窗口缩小。
-                snapshot = np.array(view, copy=True)
-                # 置只读:窗口内多个消费者拿到的是**同一个**数组对象,任何一方原地
-                # 修改都会污染其他人的检测输入。当前没有消费者这么做,设成只读是为了
-                # 让将来违反契约的写法当场报错,而不是变成一次静默误判。
-                snapshot.setflags(write=False)
-                self._frame_snapshot = snapshot
-                self._frame_snapshot_at = now
                 rect = self.graphics_capture.get_latest_frame_rect()
                 if rect is not None:
-                    self._frame_origin = (int(rect["x"]), int(rect["y"]))
+                    origin = (int(rect["x"]), int(rect["y"]))
+                else:
+                    origin = self._frame_origin
+                # 锁内复制并直接把捕获原点绑定到只读快照自身：
+                # 1) 覆写只可能发生在下一次同锁取帧调用中，完全同步；
+                # 2) 原点生命周期随快照本身，长期持有也不会被后续新帧淘汰，
+                #    释放后 manager 不再保留任何旧帧强引用。
+                snapshot = _FrameSnapshot(view, origin, copy=True, readonly=True)
+                self._frame_snapshot = snapshot
+                self._frame_snapshot_at = now
+                self._frame_snapshot_origin = origin
+                self._frame_origin = origin
                 return self._frame_snapshot
         except Exception as e:
             LOG_ERROR(f"[帧获取] 获取当前帧失败: {e}")

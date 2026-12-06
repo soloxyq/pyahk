@@ -304,6 +304,7 @@ global MaxCacheSize := 100
 
 ; 预定义常用字符串常量，避免重复创建
 global ACTION_PRESS := "press"
+global ACTION_EMERGENCY_PRESS := "emergency_press"
 global ACTION_DELAY := "delay"
 global ACTION_SEQUENCE := "sequence"
 global ACTION_CLEANUP := "cleanup"
@@ -1401,8 +1402,21 @@ IsAllowedDuringPause(action) {
 ; 接收边界依据本地 SpecialKeysPaused 再判一次；非安全动作按“已成功丢弃”返回，
 ; 避免发送方把设计内丢弃误报为传输/协议失败。
 AcceptPythonQueuedAction(priority, action) {
-    global SpecialKeysPaused
+    global SpecialKeysPaused, ACTION_PRESS, ACTION_EMERGENCY_PRESS
 
+    ; priority = 0 为 Python 下发的紧急生存动作（HP/MP 药剂），在入队边界显式标记为
+    ; emergency_press:<key>，把药剂身份一直透传到 ManagedDelayUntil 放行与最终 SendPress：
+    ; 即使 CachedHpKey/CachedMpKey 尚未同步，SpecialKeysPaused 期间仍放行，且 ForceMoveActive
+    ; 激活时也强制绕过替换（发真药键而非 f）。管理键由 HandleManagedKey 本地直接入队，不受影响。
+    if (priority = 0) {
+        if (InStr(action, ACTION_PRESS . ":") = 1) {
+            action := ACTION_EMERGENCY_PRESS . ":" . SubStr(action, StrLen(ACTION_PRESS) + 2)
+        } else if (!InStr(action, ":")) {
+            action := ACTION_EMERGENCY_PRESS . ":" . action
+        }
+        EnqueueAction(priority, action)
+        return true
+    }
     if (SpecialKeysPaused && !IsAllowedDuringPause(action)) {
         return true
     }
@@ -1588,7 +1602,11 @@ NotifyQueueOverload() {
 
 ; 判断是否为紧急动作（HP/MP等生存技能）
 IsEmergencyAction(action) {
-    global CachedHpKey, CachedMpKey, ACTION_PRESS
+    global CachedHpKey, CachedMpKey, ACTION_PRESS, ACTION_EMERGENCY_PRESS
+
+    if (InStr(action, ACTION_EMERGENCY_PRESS . ":") = 1) {
+        return true
+    }
 
     ; 🚀 解析动作类型（使用缓存）
     if (InStr(action, ":")) {
@@ -2032,7 +2050,7 @@ CachedStrLower(str) {
 ExecuteAction(action, priority := 2) {
     ; 🔧 BUG修复(AHK v2 作用域): 把分散的 global 声明统一到函数顶部,
     ; 避免在 if 分支内零散声明导致维护困难
-    global ACTION_CLEANUP, ACTION_PRESS, ACTION_SEQUENCE, ACTION_HOLD, ACTION_RELEASE
+    global ACTION_CLEANUP, ACTION_PRESS, ACTION_EMERGENCY_PRESS, ACTION_SEQUENCE, ACTION_HOLD, ACTION_RELEASE
     global ACTION_MOUSE_CLICK, ACTION_MOUSE_CLICK_AT, ACTION_DELAY, ACTION_NOTIFY
     global ACTION_SEQ_RUNNING
     global ManagedDelayUntil, RuntimeAcceptingActions
@@ -2114,7 +2132,13 @@ ExecuteAction(action, priority := 2) {
     ; hold:target / release:target,hold_ms=0 生成 press:target(down+up)。若 target
     ; 与某个 TriggerMode=2 持久持键同名,这些动作会把持键物理抬起。必须同步账本,
     ; 否则 Reconcile 以为键还按着 → 永不补按 → 持续技能整局静默失效。
-    if (actionType = ACTION_PRESS) {
+    if (actionType = ACTION_EMERGENCY_PRESS) {
+        if (SendPress(actionData, true)) {
+            if (ForgetSkillHeldKey(actionData)) {
+                ReconcileSkillHoldKeys()
+            }
+        }
+    } else if (actionType = ACTION_PRESS) {
         if (SendPress(actionData, IsEmergencyAction(action))) {
             ; press 的净效果是抬起;只有真正发出(未被替换/未被吞)时才注销账本
             if (ForgetSkillHeldKey(actionData)) {

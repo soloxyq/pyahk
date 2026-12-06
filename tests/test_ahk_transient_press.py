@@ -77,6 +77,7 @@ global RuntimeInputGeneration := 0
 global ManagedDelayUntil := 0
 global ACTION_CLEANUP := "cleanup"
 global ACTION_PRESS := "press"
+global ACTION_EMERGENCY_PRESS := "emergency_press"
 global ACTION_SEQUENCE := "sequence"
 global ACTION_HOLD := "hold"
 global ACTION_RELEASE := "release"

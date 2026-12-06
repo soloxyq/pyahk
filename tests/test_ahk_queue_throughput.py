@@ -70,7 +70,9 @@ _EXTRACT = [
     "ClearNonEmergencyQueues",
     "ClearQueue",
     "IsAllowedDuringPause",
+    "IsEmergencyAction",
     "AcceptPythonQueuedAction",
+    "SendPress",
     "EnforceQueueBudget",
     "DropOldestDroppableFrom",
     "IsDroppableAction",
@@ -83,6 +85,7 @@ _EXTRACT = [
     "QueueItem",
     "PriorityOfQueueName",
     "CachedStrSplit",
+    "CachedStrLower",
     "MonotonicMs",
     "PushFrontWait",
     "PushFrontItem",
@@ -151,6 +154,7 @@ global PendingPythonStateEvents := Map()
 global PythonStatsRetryAt := 0
 global PYTHON_STATS_RETRY_MS := 2000
 global ACTION_PRESS := "press"
+global ACTION_EMERGENCY_PRESS := "emergency_press"
 global ACTION_HOLD := "hold"
 global ACTION_RELEASE := "release"
 global ACTION_SEQUENCE := "sequence"
@@ -161,17 +165,25 @@ global ACTION_DELAY := "delay"
 global ACTION_NOTIFY := "notify"
 global ACTION_SEQ_RUNNING := "seqrun"
 global STALE_MS := __STALE_MS__
-; 真实 CachedStrSplit 的缓存(必须用真实现:此前的"每次新建数组"桩掩盖了
+global CachedHpKey := "hp"
+global CachedMpKey := "mp"
+global ForceMoveActive := false
+global ForceMoveReplacementKey := "f"
+global ForceMovePassthroughKeys := Map()
+global SendKeyMode := "direct"
+global TargetWin := ""
+; 真实 CachedStrSplit/CachedStrLower 的缓存(必须用真实现:此前的"每次新建数组"桩掩盖了
 ; ExecuteAction 原地修改共享缓存数组、重复执行同一序列逐轮丢键的 HIGH 级 BUG)
 global StringSplitCache := Map()
+global StringLowerCache := Map()
 global MaxCacheSize := 100
 
 ; ---- 计量:执行记录(动作名 + 执行时所在的 tick 序号)----
 global ExecLog := []            ; ["<action>@<tick>", ...]
 global CurrentTick := 0
 
-; ---- 桩:物理发键换成记录,持键账本已由 test_ahk_hold_ledger 覆盖 ----
-; 目标窗口/临时 press 账本由 test_ahk_transient_press 覆盖；本测试只计量队列。
+; ---- 桩:仅把最底层物理发键换成记录,SendPress/IsEmergencyAction 全部走真实源码 ----
+; 目标窗口/临时 press 账本由 test_ahk_transient_press 覆盖；本测试计量队列与执行路由。
 RefreshDirectTargetSafety() {
     return true
 }
@@ -179,7 +191,10 @@ ReleaseAllTransientPressKeys(reconcile := true) {
 }
 ReleaseAllPersistentPressKeys() {
 }
-SendPress(key, forceMoveBypass := false) {
+ShouldAddShiftModifier(key) {
+    return false
+}
+SendKeyInternal(key) {
     global ExecLog, CurrentTick
     ExecLog.Push("press:" key "@" CurrentTick)
     return true
@@ -220,10 +235,6 @@ SendEventToPython(data, bypassBackoff := false, armBackoff := true) {
     global OverloadNotifications
     OverloadNotifications.Push(data)
 }
-IsEmergencyAction(action) {
-    ; 与实现一致的判定形态:emergency 队列里的 press:hp/mp 属于救命动作
-    return InStr(action, "press:hp") = 1 || InStr(action, "press:mp") = 1
-}
 
 ReleaseAllSkillHoldKeys() {
 }
@@ -242,8 +253,15 @@ ResetAll() {
     global QueueStats, IsPaused, SpecialKeysPaused, RuntimeAcceptingActions
     global ManagedDelayUntil, ExecLog, CurrentTick
     global PendingOverloadNotify, LastOverloadNotifyAt, OverloadNotifications
-    global MAX_PENDING_ATOMS, STALE_MS, StringSplitCache
+    global MAX_PENDING_ATOMS, STALE_MS, StringSplitCache, StringLowerCache
+    global CachedHpKey, CachedMpKey, ForceMoveActive, ForceMoveReplacementKey, ForceMovePassthroughKeys
     StringSplitCache := Map()
+    StringLowerCache := Map()
+    CachedHpKey := "hp"
+    CachedMpKey := "mp"
+    ForceMoveActive := false
+    ForceMoveReplacementKey := "f"
+    ForceMovePassthroughKeys := Map()
     STALE_MS := __STALE_MS__
     PendingOverloadNotify := false
     LastOverloadNotifyAt := 0
@@ -328,11 +346,35 @@ AcceptPythonQueuedAction(2, "sequence:press:q,press:w")
 Record("s0_drop_reports_success", s0DropResult ? 1 : 0)
 Record("s0_ordinary_dropped", TotalQueueCount)
 AcceptPythonQueuedAction(0, "press:hp")
+AcceptPythonQueuedAction(0, "press:uncached_flask")
 AcceptPythonQueuedAction(2, "release:LButton")
 Record("s0_safe_actions_kept", TotalQueueCount)
 SpecialKeysPaused := false
 AcceptPythonQueuedAction(2, "press:after")
 Record("s0_after_pause_kept", TotalQueueCount)
+
+; =====================================================================
+; S0b 端到端: 缓存仍是旧药键 + SpecialKeysPaused + ForceMoveActive 同时生效时，
+;     priority=0, press:1 不仅必须入队，而且最终 SendPress 必须打出真药键 1（绝非替换键 f），
+;     且在 ManagedDelayUntil 独占窗口期间也能被 IsEmergencyAction 识别并放行。
+; =====================================================================
+ResetAll()
+CachedHpKey := "old_hp"
+CachedMpKey := "old_mp"
+SpecialKeysPaused := true
+ForceMoveActive := true
+ForceMoveReplacementKey := "f"
+ManagedDelayUntil := MonotonicMs() + 5000
+s0bAccepted := AcceptPythonQueuedAction(0, "press:1")
+Tick()
+Record("s0b_accepted", s0bAccepted ? 1 : 0)
+Record("s0b_exec_log", JoinLog())
+; 对照：本地管理键 EnqueueAction(0, "press:e") 不属于药剂，在强制移动期间仍按设计替换为 f
+ManagedDelayUntil := 0
+ExecLog := []
+EnqueueAction(0, "press:e")
+Tick()
+Record("s0b_managed_exec_log", JoinLog())
 
 ; =====================================================================
 ; S2 序列放大:占 1 个队列项(一个决策),但要 N 个 tick 才发得完(N 个原子)
@@ -1000,8 +1042,24 @@ def test_special_pause_drops_new_non_emergency_actions_at_ahk_boundary():
     d = _measure()
     assert d["s0_drop_reports_success"] == "1"
     assert d["s0_ordinary_dropped"] == "0"
-    assert d["s0_safe_actions_kept"] == "2"
-    assert d["s0_after_pause_kept"] == "3"
+    assert d["s0_safe_actions_kept"] == "3"
+    assert d["s0_after_pause_kept"] == "4"
+
+
+def test_emergency_potion_bypasses_force_move_and_managed_delay_even_with_stale_cache():
+    """P1 回归：缓存仍是旧药键、特殊键暂停、管理键独占与强制移动同时生效时，
+    Python 下发的 priority=0, press:1 最终发出的必须是真药键 1，绝不能被替换成 f。"""
+    if AHK_EXE is None:
+        print("SKIP: 未找到 AutoHotkey v2")
+        return
+    d = _measure()
+    assert d["s0b_accepted"] == "1"
+    assert d["s0b_exec_log"].startswith("press:1@"), (
+        f"紧急药剂最终发出的不是药键 1，而是 {d['s0b_exec_log']!r}"
+    )
+    assert d["s0b_managed_exec_log"].startswith("press:f@"), (
+        f"非药剂的本地管理键 press 应保持原强制移动替换语义，实际为 {d['s0b_managed_exec_log']!r}"
+    )
 
 
 def test_process_queue_tick_period():

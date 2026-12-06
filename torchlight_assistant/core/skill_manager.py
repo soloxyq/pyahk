@@ -827,9 +827,50 @@ class SkillManager:
             LOG_ERROR(f"[冷却检测] {skill_name} - 无效尺寸: {size}")
             return False
 
+        # 冷却检测模式默认保持 "hsv" + 95.0%，避免影响未验证的 PoE2/火炬等配置；
+        # 显式配置 cooldown_detection_mode="bgr" 时默认阈值 80.0%，均支持 cooldown_match_threshold 覆盖。
+        global_cfg = getattr(self, "_global_config", None)
+        raw_mode = (
+            global_cfg.get("cooldown_detection_mode", "hsv")
+            if isinstance(global_cfg, dict)
+            else "hsv"
+        )
+        detection_mode = str(raw_mode or "hsv").strip().lower()
+        if detection_mode not in ("hsv", "bgr"):
+            LOG_ERROR(
+                f"[冷却检测] 未知 cooldown_detection_mode={raw_mode!r}，回退 hsv"
+            )
+            detection_mode = "hsv"
+
+        default_threshold = 80.0 if detection_mode == "bgr" else 95.0
+        ready_threshold = default_threshold
+        raw_threshold = (
+            global_cfg.get("cooldown_match_threshold")
+            if isinstance(global_cfg, dict)
+            else None
+        )
+        if raw_threshold is not None:
+            try:
+                parsed_threshold = config_float(raw_threshold)
+                if 0.0 <= parsed_threshold <= 100.0:
+                    ready_threshold = parsed_threshold
+                else:
+                    LOG_ERROR(
+                        f"[冷却检测] cooldown_match_threshold 超出 0..100 ({raw_threshold!r})，"
+                        f"回退 {default_threshold:.1f}%"
+                    )
+            except ValueError:
+                LOG_ERROR(
+                    f"[冷却检测] cooldown_match_threshold 非法 ({raw_threshold!r})，"
+                    f"回退 {default_threshold:.1f}%"
+                )
+
         # 使用统一的接口，支持缓存帧数据
+        compare_kwargs = {"threshold": ready_threshold / 100.0}
+        if detection_mode != "hsv":
+            compare_kwargs["detection_mode"] = detection_mode
         match_percentage = self.border_frame_manager.compare_cooldown_image(
-            cached_frame, x, y, skill_name, size, threshold=0.95
+            cached_frame, x, y, skill_name, size, **compare_kwargs
         )
         
         # 向调试管理器上报技能检测区域
@@ -859,7 +900,7 @@ class SkillManager:
         # 技能冷却检测：模板保存的是技能就绪状态
         # 匹配度高表示当前状态与就绪状态相似，技能就绪
         # 匹配度低表示当前状态与就绪状态不同，技能在冷却中
-        is_ready = match_percentage >= 95.0  # 95%以上匹配度表示冷却完成
+        is_ready = match_percentage >= ready_threshold
 
         # 将状态报告给DebugDisplayManager
         if self.debug_display_manager:
